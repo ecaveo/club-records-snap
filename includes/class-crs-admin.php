@@ -2,11 +2,14 @@
 /**
  * Admin pages + form handlers.
  *
- * v1.0.1: switched from transient-based notices to URL query-param notices,
- *         and from transient-based review state to user-meta-based review state.
- *         The original transient approach got silently flushed on this host's
- *         object cache between admin-post.php redirect and the next page load,
- *         which made every form action look like it had silently failed.
+ * v1.0.2: render-the-review-inline architecture. The form on the upload page
+ *         POSTs directly to admin.php?page=crs-upload (NOT admin-post.php),
+ *         render_upload() processes the screenshot AND renders the review in
+ *         the same request. Commit POSTs every candidate row back as hidden
+ *         form fields so we don't need any server-side storage between
+ *         extract and commit. This sidesteps both the transient-cache flush
+ *         (v1.0.0 bug) and the user-meta-cache flush (v1.0.1 bug) that this
+ *         host's object cache was inflicting.
  *
  * @package ClubRecordsSnap
  */
@@ -24,11 +27,9 @@ class CRS_Admin {
 		add_action( 'admin_post_crs_save_settings',  array( __CLASS__, 'handle_save_settings' ) );
 		add_action( 'admin_post_crs_test_claude',    array( __CLASS__, 'handle_test_claude' ) );
 		add_action( 'admin_post_crs_run_seed',       array( __CLASS__, 'handle_run_seed' ) );
-		add_action( 'admin_post_crs_process_upload', array( __CLASS__, 'handle_process_upload' ) );
 		add_action( 'admin_post_crs_commit_review',  array( __CLASS__, 'handle_commit_review' ) );
 		add_action( 'admin_post_crs_save_record',    array( __CLASS__, 'handle_save_record' ) );
 		add_action( 'admin_post_crs_delete_record',  array( __CLASS__, 'handle_delete_record' ) );
-		add_action( 'admin_post_crs_discard_review', array( __CLASS__, 'handle_discard_review' ) );
 	}
 
 	public static function assets( $hook ) {
@@ -55,11 +56,6 @@ class CRS_Admin {
 
 	/* -------------- Notice helpers (URL-based, no transients) -------------- */
 
-	/**
-	 * Read crs_msg + crs_type from the current request and render a WP notice.
-	 * This replaces the old transient-based approach so it works under object
-	 * caches that flush transients aggressively between requests.
-	 */
 	public static function notice() {
 		if ( empty( $_GET['crs_msg'] ) ) return;
 		$type  = isset( $_GET['crs_type'] ) ? sanitize_text_field( wp_unslash( $_GET['crs_type'] ) ) : 'success';
@@ -68,7 +64,12 @@ class CRS_Admin {
 		echo '<div class="notice notice-' . esc_attr( $type ) . ' is-dismissible"><p>' . esc_html( $msg ) . '</p></div>';
 	}
 
-	/** Build a redirect URL carrying a notice message, redirect, exit. */
+	/** Render a one-off inline notice (used when we render after a same-request POST). */
+	public static function inline_notice( $msg, $type = 'success' ) {
+		$type  = in_array( $type, array( 'success', 'error', 'warning', 'info' ), true ) ? $type : 'info';
+		echo '<div class="notice notice-' . esc_attr( $type ) . '"><p>' . esc_html( $msg ) . '</p></div>';
+	}
+
 	private static function redirect_with( $url, $msg, $type = 'success' ) {
 		$url = add_query_arg( array(
 			'crs_msg'  => rawurlencode( $msg ),
@@ -76,21 +77,6 @@ class CRS_Admin {
 		), $url );
 		wp_safe_redirect( $url );
 		exit;
-	}
-
-	/* -------------- Review state (user meta, not transient) -------------- */
-
-	private static function save_review( $review ) {
-		update_user_meta( get_current_user_id(), 'crs_review', wp_json_encode( $review ) );
-	}
-	private static function load_review() {
-		$raw = get_user_meta( get_current_user_id(), 'crs_review', true );
-		if ( ! $raw ) return null;
-		$data = json_decode( $raw, true );
-		return is_array( $data ) ? $data : null;
-	}
-	private static function clear_review() {
-		delete_user_meta( get_current_user_id(), 'crs_review' );
 	}
 
 	/* -------------- Renderers -------------- */
@@ -117,13 +103,74 @@ class CRS_Admin {
 		include CRS_PLUGIN_DIR . 'admin/views/records.php';
 	}
 
+	/**
+	 * Upload page: if a screenshot was POSTed to this same page, process it
+	 * and render the review. Otherwise render the upload form. No
+	 * cross-request storage; this avoids the object-cache eviction that
+	 * silently broke the transient and user-meta approaches.
+	 */
 	public static function render_upload() {
 		self::check_cap();
-		if ( ! empty( $_GET['discard'] ) ) {
-			self::clear_review();
-			wp_safe_redirect( admin_url( 'admin.php?page=crs-upload' ) ); exit;
+
+		$review        = null;
+		$inline_notice = null;
+
+		$is_upload_post = isset( $_SERVER['REQUEST_METHOD'] ) && 'POST' === $_SERVER['REQUEST_METHOD']
+			&& isset( $_POST['crs_action'] ) && 'extract' === $_POST['crs_action'];
+
+		if ( $is_upload_post ) {
+			check_admin_referer( 'crs_extract' );
+
+			if ( empty( $_FILES['screenshot']['tmp_name'] ) ) {
+				$inline_notice = array( 'No file uploaded.', 'error' );
+			} else {
+				$tmp        = $_FILES['screenshot']['tmp_name'];
+				$media_type = $_FILES['screenshot']['type'] ?: 'image/png';
+				$context    = array(
+					'sex'   => sanitize_text_field( wp_unslash( $_POST['ctx_sex']   ?? '' ) ),
+					'year'  => (int) ( $_POST['ctx_year'] ?? 0 ),
+					'event' => sanitize_text_field( wp_unslash( $_POST['ctx_event'] ?? '' ) ),
+				);
+
+				error_log( '[CRS] extract starting: ' . $_FILES['screenshot']['name'] );
+				$res = CRS_Snap::process_image( $tmp, $media_type, $context );
+
+				if ( is_wp_error( $res ) ) {
+					$err = $res->get_error_message();
+					error_log( '[CRS] extract failed: ' . $err );
+					$inline_notice = array( 'Extraction failed: ' . $err, 'error' );
+				} else {
+					error_log( '[CRS] extract OK: ' . count( $res['candidates'] ) . ' candidates' );
+
+					// Save attachment to media library for the audit log.
+					require_once ABSPATH . 'wp-admin/includes/file.php';
+					require_once ABSPATH . 'wp-admin/includes/media.php';
+					require_once ABSPATH . 'wp-admin/includes/image.php';
+					$attach_id = media_handle_upload( 'screenshot', 0 );
+					$attach_id = is_wp_error( $attach_id ) ? null : (int) $attach_id;
+
+					global $wpdb;
+					$wpdb->insert( $wpdb->prefix . 'crs_uploads', array(
+						'filename'        => $_FILES['screenshot']['name'],
+						'attachment_id'   => $attach_id,
+						'context_year'    => $res['year'] ?: null,
+						'context_sex'     => $res['sex'] ?: null,
+						'context_event'   => $res['event'] ?: null,
+						'extracted_count' => count( $res['candidates'] ),
+						'raw_extraction'  => isset( $res['raw'] ) ? $res['raw'] : '',
+						'uploaded_by'     => get_current_user_id(),
+					) );
+					$res['upload_id'] = (int) $wpdb->insert_id;
+
+					$review        = $res;
+					$inline_notice = array(
+						sprintf( 'Extracted %d candidate rows. Tick the ones you want to commit and click Save.', count( $review['candidates'] ) ),
+						'success'
+					);
+				}
+			}
 		}
-		$review = self::load_review();
+
 		include CRS_PLUGIN_DIR . 'admin/views/upload.php';
 	}
 
@@ -133,7 +180,7 @@ class CRS_Admin {
 		include CRS_PLUGIN_DIR . 'admin/views/settings.php';
 	}
 
-	/* -------------- Handlers -------------- */
+	/* -------------- Handlers (admin-post.php endpoints) -------------- */
 
 	public static function handle_save_settings() {
 		self::check_cap();
@@ -181,98 +228,45 @@ class CRS_Admin {
 		self::redirect_with( admin_url( 'admin.php?page=club-records-snap' ), $msg, 'success' );
 	}
 
-	public static function handle_process_upload() {
-		self::check_cap();
-		check_admin_referer( 'crs_process_upload' );
-
-		if ( empty( $_FILES['screenshot']['tmp_name'] ) ) {
-			self::redirect_with( admin_url( 'admin.php?page=crs-upload' ), 'No file uploaded.', 'error' );
-		}
-
-		$tmp        = $_FILES['screenshot']['tmp_name'];
-		$media_type = $_FILES['screenshot']['type'] ?: 'image/png';
-		$context    = array(
-			'sex'   => sanitize_text_field( wp_unslash( $_POST['ctx_sex'] ?? '' ) ),
-			'year'  => (int) ( $_POST['ctx_year'] ?? 0 ),
-			'event' => sanitize_text_field( wp_unslash( $_POST['ctx_event'] ?? '' ) ),
-		);
-
-		error_log( '[CRS] process_upload starting: ' . $_FILES['screenshot']['name'] );
-		$review = CRS_Snap::process_image( $tmp, $media_type, $context );
-
-		if ( is_wp_error( $review ) ) {
-			$err = $review->get_error_message();
-			error_log( '[CRS] process_upload extraction failed: ' . $err );
-			self::redirect_with( admin_url( 'admin.php?page=crs-upload' ), 'Extraction failed: ' . $err, 'error' );
-		}
-		error_log( '[CRS] process_upload extracted ' . count( $review['candidates'] ) . ' candidates' );
-
-		// Save uploaded image to media library for the audit log.
-		require_once ABSPATH . 'wp-admin/includes/file.php';
-		require_once ABSPATH . 'wp-admin/includes/media.php';
-		require_once ABSPATH . 'wp-admin/includes/image.php';
-		$attach_id = media_handle_upload( 'screenshot', 0 );
-		$attach_id = is_wp_error( $attach_id ) ? null : (int) $attach_id;
-
-		global $wpdb;
-		$wpdb->insert( $wpdb->prefix . 'crs_uploads', array(
-			'filename'        => $_FILES['screenshot']['name'],
-			'attachment_id'   => $attach_id,
-			'context_year'    => $review['year'] ?: null,
-			'context_sex'     => $review['sex'] ?: null,
-			'context_event'   => $review['event'] ?: null,
-			'extracted_count' => count( $review['candidates'] ),
-			'raw_extraction'  => isset( $review['raw'] ) ? $review['raw'] : '',
-			'uploaded_by'     => get_current_user_id(),
-		) );
-		$review['upload_id'] = (int) $wpdb->insert_id;
-
-		self::save_review( $review );
-		self::redirect_with(
-			admin_url( 'admin.php?page=crs-upload' ),
-			sprintf( 'Extracted %d candidate rows. Review below.', count( $review['candidates'] ) ),
-			'success'
-		);
-	}
-
+	/**
+	 * Commit reviewed candidates. Each candidate row is POSTed back as a
+	 * JSON-encoded hidden input — no server-side cross-request storage needed.
+	 */
 	public static function handle_commit_review() {
 		self::check_cap();
 		check_admin_referer( 'crs_commit_review' );
 
-		$review = self::load_review();
-		if ( ! $review ) {
-			self::redirect_with( admin_url( 'admin.php?page=crs-upload' ), 'Review session expired. Re-upload the screenshot.', 'error' );
-		}
+		$upload_id = (int) ( $_POST['upload_id'] ?? 0 );
+		$selected  = isset( $_POST['accept'] ) && is_array( $_POST['accept'] ) ? array_map( 'intval', $_POST['accept'] ) : array();
+		$raw_rows  = isset( $_POST['candidates'] ) && is_array( $_POST['candidates'] ) ? $_POST['candidates'] : array();
 
-		$selected = isset( $_POST['accept'] ) && is_array( $_POST['accept'] ) ? array_map( 'intval', $_POST['accept'] ) : array();
 		$to_commit = array();
-		foreach ( $review['candidates'] as $i => $c ) {
-			if ( in_array( $i, $selected, true ) ) $to_commit[] = $c;
+		foreach ( $raw_rows as $i => $json ) {
+			if ( ! in_array( (int) $i, $selected, true ) ) continue;
+			$row = json_decode( wp_unslash( $json ), true );
+			if ( ! is_array( $row ) ) continue;
+			$to_commit[] = $row;
 		}
 
-		$res = CRS_Snap::commit( $to_commit, $review['upload_id'] ?? 0 );
+		if ( empty( $to_commit ) ) {
+			self::redirect_with( admin_url( 'admin.php?page=crs-upload' ), 'Nothing selected — no records changed.', 'warning' );
+		}
 
-		if ( ! empty( $review['upload_id'] ) ) {
+		$res = CRS_Snap::commit( $to_commit, $upload_id );
+
+		if ( $upload_id > 0 ) {
 			global $wpdb;
 			$wpdb->update( $wpdb->prefix . 'crs_uploads',
 				array( 'records_updated' => $res['created'] + $res['updated'] ),
-				array( 'id' => $review['upload_id'] )
+				array( 'id' => $upload_id )
 			);
 		}
 
-		self::clear_review();
 		$msg = sprintf(
 			'%d created, %d updated, %d skipped from %d selected rows.',
 			$res['created'], $res['updated'], $res['skipped'], count( $to_commit )
 		);
 		self::redirect_with( admin_url( 'admin.php?page=crs-records' ), $msg, 'success' );
-	}
-
-	public static function handle_discard_review() {
-		self::check_cap();
-		check_admin_referer( 'crs_discard_review' );
-		self::clear_review();
-		self::redirect_with( admin_url( 'admin.php?page=crs-upload' ), 'Review discarded.', 'info' );
 	}
 
 	public static function handle_save_record() {

@@ -2,13 +2,14 @@
 <div class="wrap crs-wrap">
 	<h1>Upload Screenshot</h1>
 	<?php CRS_Admin::notice(); ?>
+	<?php if ( ! empty( $inline_notice ) ) CRS_Admin::inline_notice( $inline_notice[0], $inline_notice[1] ); ?>
 
 	<?php if ( ! $review ) : ?>
 		<p>Drop or browse to a Power of 10 club rankings screenshot. Claude will read it and propose record updates. You review and confirm before anything is saved.</p>
 
-		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>" enctype="multipart/form-data" class="crs-upload-form">
-			<?php wp_nonce_field( 'crs_process_upload' ); ?>
-			<input type="hidden" name="action" value="crs_process_upload" />
+		<form method="post" action="<?php echo esc_url( admin_url( 'admin.php?page=crs-upload' ) ); ?>" enctype="multipart/form-data" class="crs-upload-form">
+			<?php wp_nonce_field( 'crs_extract' ); ?>
+			<input type="hidden" name="crs_action" value="extract" />
 
 			<div class="crs-dropzone" id="crs-dropzone">
 				<input type="file" name="screenshot" id="crs-screenshot" accept="image/*" required />
@@ -41,6 +42,7 @@
 		<form method="post" action="<?php echo esc_url( admin_url( 'admin-post.php' ) ); ?>">
 			<?php wp_nonce_field( 'crs_commit_review' ); ?>
 			<input type="hidden" name="action" value="crs_commit_review" />
+			<input type="hidden" name="upload_id" value="<?php echo (int) ( $review['upload_id'] ?? 0 ); ?>" />
 
 			<table class="widefat striped crs-review-table">
 				<thead>
@@ -57,9 +59,15 @@
 						'skip_wind'        => 'SKIP (wind)',
 						'skip_not_better'  => 'SKIP (not better)',
 					);
+					// Serialise the whole candidate as a hidden JSON input so commit
+					// can rebuild it without any server-side cross-request storage.
+					$json = wp_json_encode( $c );
 				?>
 					<tr>
-						<td><input type="checkbox" name="accept[]" value="<?php echo (int) $i; ?>" <?php checked( $is_action ); ?> /></td>
+						<td>
+							<input type="checkbox" name="accept[]" value="<?php echo (int) $i; ?>" <?php checked( $is_action ); ?> />
+							<input type="hidden" name="candidates[<?php echo (int) $i; ?>]" value="<?php echo esc_attr( $json ); ?>" />
+						</td>
 						<td><span class="crs-action-badge <?php echo $badge_cls; ?>"><?php echo esc_html( $labels[ $c['suggested_action'] ] ?? $c['suggested_action'] ); ?></span></td>
 						<td><?php echo esc_html( $c['age_group'] ); ?></td>
 						<td><?php echo esc_html( $c['athlete_name'] ); ?></td>
@@ -75,7 +83,7 @@
 
 			<p style="margin-top:1em;">
 				<button class="button button-primary button-large" type="submit">Save selected rows</button>
-				<a class="button" href="<?php echo esc_url( admin_url( 'admin.php?page=crs-upload&discard=1' ) ); ?>">Discard &amp; start over</a>
+				<a class="button" href="<?php echo esc_url( admin_url( 'admin.php?page=crs-upload' ) ); ?>">Discard &amp; start over</a>
 			</p>
 		</form>
 

@@ -4,7 +4,7 @@ Tags: athletics, records, power of 10, club, sports, claude, ocr
 Requires at least: 6.0
 Tested up to: 6.6
 Requires PHP: 7.4
-Stable tag: 1.0.1
+Stable tag: 1.0.2
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -48,6 +48,9 @@ Yes. Use the Records page to add or edit any cell manually.
 If Claude sees a wind value with a "w" prefix (e.g. "w2.4"), the upload review marks that row as SKIP (wind) so it doesn't become a record.
 
 == Changelog ==
+
+= 1.0.2 =
+* Fix: screenshot review table never appeared even when Claude returned candidates, because user_meta was also being flushed between requests on hosts with aggressive object caches. The upload form now POSTs to the upload page itself and the review renders inline in the same request; the commit form serialises candidates as hidden JSON inputs so no cross-request storage is needed.
 
 = 1.0.1 =
 * Fix: admin notices and screenshot-review state were silently lost on hosts whose object cache flushes transients between requests (every action looked like it had done nothing). Notices now travel via URL query params and the review payload is stored in user meta.
