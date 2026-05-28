@@ -2,6 +2,12 @@
 /**
  * Admin pages + form handlers.
  *
+ * v1.0.1: switched from transient-based notices to URL query-param notices,
+ *         and from transient-based review state to user-meta-based review state.
+ *         The original transient approach got silently flushed on this host's
+ *         object cache between admin-post.php redirect and the next page load,
+ *         which made every form action look like it had silently failed.
+ *
  * @package ClubRecordsSnap
  */
 
@@ -22,6 +28,7 @@ class CRS_Admin {
 		add_action( 'admin_post_crs_commit_review',  array( __CLASS__, 'handle_commit_review' ) );
 		add_action( 'admin_post_crs_save_record',    array( __CLASS__, 'handle_save_record' ) );
 		add_action( 'admin_post_crs_delete_record',  array( __CLASS__, 'handle_delete_record' ) );
+		add_action( 'admin_post_crs_discard_review', array( __CLASS__, 'handle_discard_review' ) );
 	}
 
 	public static function assets( $hook ) {
@@ -46,17 +53,44 @@ class CRS_Admin {
 		if ( ! current_user_can( self::CAP ) ) wp_die( 'Insufficient permissions.' );
 	}
 
+	/* -------------- Notice helpers (URL-based, no transients) -------------- */
+
+	/**
+	 * Read crs_msg + crs_type from the current request and render a WP notice.
+	 * This replaces the old transient-based approach so it works under object
+	 * caches that flush transients aggressively between requests.
+	 */
 	public static function notice() {
-		$n = get_transient( 'crs_notice' );
-		if ( ! $n ) return;
-		delete_transient( 'crs_notice' );
-		$type = is_array( $n ) && isset( $n['type'] ) ? $n['type'] : 'success';
-		$msg  = is_array( $n ) ? ( $n['msg'] ?? '' ) : $n;
-		echo '<div class="notice notice-' . esc_attr( $type ) . ' is-dismissible"><p>' . wp_kses_post( $msg ) . '</p></div>';
+		if ( empty( $_GET['crs_msg'] ) ) return;
+		$type  = isset( $_GET['crs_type'] ) ? sanitize_text_field( wp_unslash( $_GET['crs_type'] ) ) : 'success';
+		$type  = in_array( $type, array( 'success', 'error', 'warning', 'info' ), true ) ? $type : 'info';
+		$msg   = sanitize_text_field( wp_unslash( $_GET['crs_msg'] ) );
+		echo '<div class="notice notice-' . esc_attr( $type ) . ' is-dismissible"><p>' . esc_html( $msg ) . '</p></div>';
 	}
 
-	private static function set_notice( $msg, $type = 'success' ) {
-		set_transient( 'crs_notice', array( 'msg' => $msg, 'type' => $type ), 30 );
+	/** Build a redirect URL carrying a notice message, redirect, exit. */
+	private static function redirect_with( $url, $msg, $type = 'success' ) {
+		$url = add_query_arg( array(
+			'crs_msg'  => rawurlencode( $msg ),
+			'crs_type' => $type,
+		), $url );
+		wp_safe_redirect( $url );
+		exit;
+	}
+
+	/* -------------- Review state (user meta, not transient) -------------- */
+
+	private static function save_review( $review ) {
+		update_user_meta( get_current_user_id(), 'crs_review', wp_json_encode( $review ) );
+	}
+	private static function load_review() {
+		$raw = get_user_meta( get_current_user_id(), 'crs_review', true );
+		if ( ! $raw ) return null;
+		$data = json_decode( $raw, true );
+		return is_array( $data ) ? $data : null;
+	}
+	private static function clear_review() {
+		delete_user_meta( get_current_user_id(), 'crs_review' );
 	}
 
 	/* -------------- Renderers -------------- */
@@ -85,7 +119,11 @@ class CRS_Admin {
 
 	public static function render_upload() {
 		self::check_cap();
-		$review = get_transient( 'crs_review_' . get_current_user_id() );
+		if ( ! empty( $_GET['discard'] ) ) {
+			self::clear_review();
+			wp_safe_redirect( admin_url( 'admin.php?page=crs-upload' ) ); exit;
+		}
+		$review = self::load_review();
 		include CRS_PLUGIN_DIR . 'admin/views/upload.php';
 	}
 
@@ -113,9 +151,7 @@ class CRS_Admin {
 			'performances_since' => sanitize_text_field( wp_unslash( $_POST['performances_since'] ?? '2022-01-01' ) ),
 		);
 		crs_update_settings( $patch );
-		self::set_notice( 'Settings saved.' );
-		wp_safe_redirect( admin_url( 'admin.php?page=crs-settings' ) );
-		exit;
+		self::redirect_with( admin_url( 'admin.php?page=crs-settings' ), 'Settings saved.', 'success' );
 	}
 
 	public static function handle_test_claude() {
@@ -123,12 +159,11 @@ class CRS_Admin {
 		check_admin_referer( 'crs_test_claude' );
 		$res = CRS_Claude::test_connection();
 		if ( is_wp_error( $res ) ) {
-			self::set_notice( 'Claude API test failed: ' . esc_html( $res->get_error_message() ), 'error' );
-		} else {
-			self::set_notice( 'Claude API connection successful (200 OK).' );
+			$msg = 'Claude API test failed: ' . $res->get_error_message();
+			error_log( '[CRS] test_claude failed: ' . $res->get_error_message() );
+			self::redirect_with( admin_url( 'admin.php?page=crs-settings' ), $msg, 'error' );
 		}
-		wp_safe_redirect( admin_url( 'admin.php?page=crs-settings' ) );
-		exit;
+		self::redirect_with( admin_url( 'admin.php?page=crs-settings' ), 'Claude API connection successful (200 OK).', 'success' );
 	}
 
 	public static function handle_run_seed() {
@@ -140,13 +175,10 @@ class CRS_Admin {
 			$res['women'], $res['men'], $res['skipped']
 		);
 		if ( ! empty( $res['errors'] ) ) {
-			$msg .= ' Errors: ' . implode( '; ', array_map( 'esc_html', $res['errors'] ) );
-			self::set_notice( $msg, 'warning' );
-		} else {
-			self::set_notice( $msg );
+			$msg .= ' Errors: ' . implode( '; ', array_map( 'strip_tags', $res['errors'] ) );
+			self::redirect_with( admin_url( 'admin.php?page=club-records-snap' ), $msg, 'warning' );
 		}
-		wp_safe_redirect( admin_url( 'admin.php?page=club-records-snap' ) );
-		exit;
+		self::redirect_with( admin_url( 'admin.php?page=club-records-snap' ), $msg, 'success' );
 	}
 
 	public static function handle_process_upload() {
@@ -154,8 +186,7 @@ class CRS_Admin {
 		check_admin_referer( 'crs_process_upload' );
 
 		if ( empty( $_FILES['screenshot']['tmp_name'] ) ) {
-			self::set_notice( 'No file uploaded.', 'error' );
-			wp_safe_redirect( admin_url( 'admin.php?page=crs-upload' ) ); exit;
+			self::redirect_with( admin_url( 'admin.php?page=crs-upload' ), 'No file uploaded.', 'error' );
 		}
 
 		$tmp        = $_FILES['screenshot']['tmp_name'];
@@ -166,11 +197,15 @@ class CRS_Admin {
 			'event' => sanitize_text_field( wp_unslash( $_POST['ctx_event'] ?? '' ) ),
 		);
 
+		error_log( '[CRS] process_upload starting: ' . $_FILES['screenshot']['name'] );
 		$review = CRS_Snap::process_image( $tmp, $media_type, $context );
+
 		if ( is_wp_error( $review ) ) {
-			self::set_notice( 'Extraction failed: ' . esc_html( $review->get_error_message() ), 'error' );
-			wp_safe_redirect( admin_url( 'admin.php?page=crs-upload' ) ); exit;
+			$err = $review->get_error_message();
+			error_log( '[CRS] process_upload extraction failed: ' . $err );
+			self::redirect_with( admin_url( 'admin.php?page=crs-upload' ), 'Extraction failed: ' . $err, 'error' );
 		}
+		error_log( '[CRS] process_upload extracted ' . count( $review['candidates'] ) . ' candidates' );
 
 		// Save uploaded image to media library for the audit log.
 		require_once ABSPATH . 'wp-admin/includes/file.php';
@@ -187,24 +222,26 @@ class CRS_Admin {
 			'context_sex'     => $review['sex'] ?: null,
 			'context_event'   => $review['event'] ?: null,
 			'extracted_count' => count( $review['candidates'] ),
-			'raw_extraction'  => $review['raw'] ?? '',
+			'raw_extraction'  => isset( $review['raw'] ) ? $review['raw'] : '',
 			'uploaded_by'     => get_current_user_id(),
 		) );
 		$review['upload_id'] = (int) $wpdb->insert_id;
 
-		set_transient( 'crs_review_' . get_current_user_id(), $review, HOUR_IN_SECONDS );
-		wp_safe_redirect( admin_url( 'admin.php?page=crs-upload' ) );
-		exit;
+		self::save_review( $review );
+		self::redirect_with(
+			admin_url( 'admin.php?page=crs-upload' ),
+			sprintf( 'Extracted %d candidate rows. Review below.', count( $review['candidates'] ) ),
+			'success'
+		);
 	}
 
 	public static function handle_commit_review() {
 		self::check_cap();
 		check_admin_referer( 'crs_commit_review' );
 
-		$review = get_transient( 'crs_review_' . get_current_user_id() );
+		$review = self::load_review();
 		if ( ! $review ) {
-			self::set_notice( 'Review session expired. Re-upload the screenshot.', 'error' );
-			wp_safe_redirect( admin_url( 'admin.php?page=crs-upload' ) ); exit;
+			self::redirect_with( admin_url( 'admin.php?page=crs-upload' ), 'Review session expired. Re-upload the screenshot.', 'error' );
 		}
 
 		$selected = isset( $_POST['accept'] ) && is_array( $_POST['accept'] ) ? array_map( 'intval', $_POST['accept'] ) : array();
@@ -215,7 +252,6 @@ class CRS_Admin {
 
 		$res = CRS_Snap::commit( $to_commit, $review['upload_id'] ?? 0 );
 
-		// Update upload audit row.
 		if ( ! empty( $review['upload_id'] ) ) {
 			global $wpdb;
 			$wpdb->update( $wpdb->prefix . 'crs_uploads',
@@ -224,13 +260,19 @@ class CRS_Admin {
 			);
 		}
 
-		delete_transient( 'crs_review_' . get_current_user_id() );
-		self::set_notice( sprintf(
+		self::clear_review();
+		$msg = sprintf(
 			'%d created, %d updated, %d skipped from %d selected rows.',
 			$res['created'], $res['updated'], $res['skipped'], count( $to_commit )
-		) );
-		wp_safe_redirect( admin_url( 'admin.php?page=crs-records' ) );
-		exit;
+		);
+		self::redirect_with( admin_url( 'admin.php?page=crs-records' ), $msg, 'success' );
+	}
+
+	public static function handle_discard_review() {
+		self::check_cap();
+		check_admin_referer( 'crs_discard_review' );
+		self::clear_review();
+		self::redirect_with( admin_url( 'admin.php?page=crs-upload' ), 'Review discarded.', 'info' );
 	}
 
 	public static function handle_save_record() {
@@ -246,7 +288,7 @@ class CRS_Admin {
 			'venue'              => sanitize_text_field( wp_unslash( $_POST['venue'] ?? '' ) ),
 			'perf_date'          => sanitize_text_field( wp_unslash( $_POST['perf_date'] ?? '' ) ) ?: null,
 			'is_manual_override' => ! empty( $_POST['is_manual_override'] ) ? 1 : 0,
-			'source'             => $id ? 'manual' : 'manual',
+			'source'             => 'manual',
 			'notes'              => sanitize_textarea_field( wp_unslash( $_POST['notes'] ?? '' ) ),
 		);
 		$fields['performance_value'] = CRS_PerfValue::parse( $fields['performance_raw'], $fields['event'] )['value'];
@@ -255,9 +297,7 @@ class CRS_Admin {
 		} else {
 			CRS_Records::maybe_upsert( $fields, true );
 		}
-		self::set_notice( 'Record saved.' );
-		wp_safe_redirect( admin_url( 'admin.php?page=crs-records' ) );
-		exit;
+		self::redirect_with( admin_url( 'admin.php?page=crs-records' ), 'Record saved.', 'success' );
 	}
 
 	public static function handle_delete_record() {
@@ -265,8 +305,6 @@ class CRS_Admin {
 		check_admin_referer( 'crs_delete_record' );
 		$id = (int) ( $_POST['id'] ?? 0 );
 		if ( $id ) CRS_Records::delete( $id );
-		self::set_notice( 'Record deleted.' );
-		wp_safe_redirect( admin_url( 'admin.php?page=crs-records' ) );
-		exit;
+		self::redirect_with( admin_url( 'admin.php?page=crs-records' ), 'Record deleted.', 'success' );
 	}
 }

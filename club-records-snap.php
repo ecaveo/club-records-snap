@@ -3,7 +3,7 @@
  * Plugin Name:       Club Records Snap
  * Plugin URI:        https://github.com/ecaveo/club-records-snap
  * Description:       Athletics club age-group records with a simple workflow: import existing records from a legacy Ninja Tables source, then keep them current by dropping in Power of 10 screenshots — Claude vision OCR extracts the performances, you review, and the plugin updates the records table.
- * Version:           1.0.0
+ * Version:           1.0.1
  * Requires at least: 6.0
  * Requires PHP:      7.4
  * Author:            Brentwood Beagles Athletics Club
@@ -17,7 +17,7 @@
 
 defined( 'ABSPATH' ) || exit;
 
-define( 'CRS_VERSION', '1.0.0' );
+define( 'CRS_VERSION', '1.0.1' );
 define( 'CRS_PLUGIN_FILE', __FILE__ );
 define( 'CRS_PLUGIN_DIR', plugin_dir_path( __FILE__ ) );
 define( 'CRS_PLUGIN_URL', plugin_dir_url( __FILE__ ) );
