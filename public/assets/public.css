@@ -1,0 +1,15 @@
+.crs-records-wrapper { margin: 1em 0; }
+.crs-controls {
+	display:flex; flex-wrap:wrap; gap:1em 1.5em; align-items:center;
+	margin-bottom:.75em; padding:.5em .75em; background:rgba(255,255,255,.05); border-radius:4px;
+}
+.crs-control-group { display:flex; gap:.5em; align-items:center; }
+.crs-control-group strong { font-weight:600; }
+.crs-control-group label { cursor:pointer; }
+.crs-control-group input[type=radio], .crs-control-group input[type=checkbox] { margin-right:.25em; }
+.crs-filter { flex:1 1 250px; min-width:200px; }
+.crs-filter-input {
+	width:100%; padding:.4em .75em; border:1px solid #ccc; border-radius:4px; box-sizing:border-box;
+}
+.crs-records { width:100%; }
+.crs-row.crs-empty { opacity:.55; }

@@ -1,0 +1,19 @@
+.crs-wrap pre { background:#f6f7f7; padding:1em; border-radius:4px; white-space:pre-wrap; }
+.crs-stat-grid { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); gap:1em; max-width:800px; margin:1em 0; }
+.crs-stat { background:#fff; border:1px solid #ccd0d4; border-radius:6px; padding:1em; text-align:center; display:flex; flex-direction:column; }
+.crs-stat .num { font-size:2em; font-weight:700; color:#2271b1; }
+
+.crs-dropzone { border:2px dashed #aaa; border-radius:6px; padding:2em; text-align:center; background:#fafafa; transition:background .2s,border-color .2s; }
+.crs-dropzone.dragover { background:#e6f0ff; border-color:#2271b1; }
+.crs-dropzone input[type=file] { display:block; margin:0 auto 1em; }
+.crs-dropzone-hint { color:#666; }
+
+.crs-action-badge { display:inline-block; padding:.15em .6em; border-radius:10px; font-size:.85em; color:#fff; font-weight:600; }
+.crs-action-create { background:#2c7; }
+.crs-action-update { background:#2271b1; }
+.crs-action-skip_uka { background:#888; }
+.crs-action-skip_wind { background:#dba617; color:#000; }
+.crs-action-skip_not_better { background:#666; }
+
+.crs-review-table small { color:#666; }
+.crs-add-form input[type=text], .crs-add-form input[type=date] { width:300px; max-width:100%; }
