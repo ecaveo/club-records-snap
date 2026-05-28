@@ -4,7 +4,7 @@ Tags: athletics, records, power of 10, club, sports, claude, ocr
 Requires at least: 6.0
 Tested up to: 6.6
 Requires PHP: 7.4
-Stable tag: 1.0.2
+Stable tag: 1.0.3
 License: GPL-2.0-or-later
 License URI: https://www.gnu.org/licenses/gpl-2.0.html
 
@@ -48,6 +48,9 @@ Yes. Use the Records page to add or edit any cell manually.
 If Claude sees a wind value with a "w" prefix (e.g. "w2.4"), the upload review marks that row as SKIP (wind) so it doesn't become a record.
 
 == Changelog ==
+
+= 1.0.3 =
+* Fix (critical): the legacy Ninja Tables seeder mis-bucketed every Senior, u20, u23 and Masters record into the U14 cell. The mapper read the age column from ninja_column_3 only, which is empty on those rows, and then cast the empty ninja_column_4 to integer 0 which falls inside the U14 range. The mapper now reads column_3, then column_2, then column_4, treats empty cells as missing, and recognises v-tags (v35–v80) when they appear in column_4. After installing, click "Run seed now" on the Dashboard — the seed is now idempotent and wipes previous source=ninja_seed rows first, so a re-run rewrites every legacy record into its correct age group. Manually-entered records are untouched.
 
 = 1.0.2 =
 * Fix: screenshot review table never appeared even when Claude returned candidates, because user_meta was also being flushed between requests on hosts with aggressive object caches. The upload form now POSTs to the upload page itself and the review renders inline in the same request; the commit form serialises candidates as hidden JSON inputs so no cross-request storage is needed.

@@ -218,8 +218,8 @@ class CRS_Admin {
 		check_admin_referer( 'crs_run_seed' );
 		$res = CRS_Seeder::run();
 		$msg = sprintf(
-			'Seed complete: %d women, %d men records imported. %d rows skipped (blanks/headers/UKA-disallowed).',
-			$res['women'], $res['men'], $res['skipped']
+			'Seed complete: %d previous seed records wiped, %d women + %d men re-imported, %d rows skipped (blanks/headers/UKA-disallowed). Manually-entered records were not touched.',
+			isset( $res['wiped'] ) ? (int) $res['wiped'] : 0, $res['women'], $res['men'], $res['skipped']
 		);
 		if ( ! empty( $res['errors'] ) ) {
 			$msg .= ' Errors: ' . implode( '; ', array_map( 'strip_tags', $res['errors'] ) );

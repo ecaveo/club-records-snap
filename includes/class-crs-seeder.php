@@ -5,15 +5,24 @@
  * Imports legacy records from the two Ninja Tables on the BBAC site
  * (women table 9354, men table 9359) into the single crs_records table.
  *
- * Column meaning in the legacy Ninja table (verified live):
- *   ninja_column_1 = event       (e.g. "60m", "Long Jump")
- *   ninja_column_2 = school year (sometimes — ignored)
- *   ninja_column_3 = age group   (e.g. "u14", "u20", or "sen")
- *   ninja_column_4 = age value   (numeric)
- *   ninja_column_5 = performance (e.g. "8.59i", "4.89", "12.34w")
+ * Actual column meaning in the legacy Ninja table (verified live against
+ * tables 9354 and 9359 on beagles.org.uk):
+ *   ninja_column_1 = event              ("60m", "100m", "Long Jump", "Mile", ...)
+ *   ninja_column_2 = age-group label    ("yr8", "u20", "Senior", "Masters", ...,
+ *                                        often suffixed with implement weight e.g. "u20 6kg")
+ *   ninja_column_3 = u-tag              ("u14", "u16", ...) — present for year-group
+ *                                       rows; empty for Senior / u20 / u23 / Masters rows
+ *   ninja_column_4 = numeric age OR v-tag ("13", "14", ... for kids; "v35"/"v40"/...
+ *                                          for Masters; empty for Senior/u20/u23)
+ *   ninja_column_5 = performance
  *   ninja_column_6 = athlete name
  *   ninja_column_7 = venue
  *   ninja_column_8 = date (DD/MM/YYYY)
+ *
+ * The age-group resolver tries column_3 (u-tag), then column_2 (label),
+ * then column_4 (numeric or v-tag) — first hit wins. Empty cells are
+ * treated as missing, NOT as integer 0 (which used to silently bucket
+ * every Senior / u20 / u23 / Masters row into U14).
  *
  * Returns counts. Throws nothing — errors surfaced via WP_Error.
  *
@@ -60,15 +69,23 @@ class CRS_Seeder {
 	/**
 	 * Run the seed across both gender tables.
 	 *
-	 * For each (sex, age_group, event) cell, pick the single BEST candidate
-	 * from the legacy Ninja rows and insert that. Avoids "last row wins"
-	 * which can lose better records when multiple historical rows exist.
+	 * v1.0.3: idempotent — first wipes every existing source='ninja_seed' row
+	 *         (so re-running the seed picks up the new mapping logic and
+	 *         removes records mis-bucketed by older versions). Manually-
+	 *         entered records (source='manual') are untouched.
 	 *
-	 * @return array { women, men, skipped, errors[] }
+	 * @return array { women, men, skipped, wiped, errors[] }
 	 */
 	public static function run() {
+		global $wpdb;
 		$settings = crs_get_settings();
-		$result   = array( 'women' => 0, 'men' => 0, 'skipped' => 0, 'errors' => array() );
+		$result   = array( 'women' => 0, 'men' => 0, 'skipped' => 0, 'wiped' => 0, 'errors' => array() );
+
+		// Wipe previous seed rows so a re-run reflects the current mapping logic.
+		$result['wiped'] = (int) $wpdb->query( $wpdb->prepare(
+			"DELETE FROM {$wpdb->prefix}crs_records WHERE source = %s",
+			'ninja_seed'
+		) );
 
 		foreach ( array( 'women' => $settings['ninja_women_id'], 'men' => $settings['ninja_men_id'] ) as $gender => $table_id ) {
 			$sex  = $gender === 'women' ? 'F' : 'M';
@@ -120,16 +137,20 @@ class CRS_Seeder {
 	protected static function map_row( array $row, $sex ) {
 		$v = isset( $row['value'] ) ? $row['value'] : array();
 
-		$event_raw = isset( $v['ninja_column_1'] ) ? trim( $v['ninja_column_1'] ) : '';
-		$age_raw   = isset( $v['ninja_column_3'] ) ? trim( strtolower( $v['ninja_column_3'] ) ) : '';
-		$age_num   = isset( $v['ninja_column_4'] ) ? (int) $v['ninja_column_4'] : null;
-		$perf      = isset( $v['ninja_column_5'] ) ? trim( $v['ninja_column_5'] ) : '';
-		$athlete   = isset( $v['ninja_column_6'] ) ? trim( $v['ninja_column_6'] ) : '';
-		$venue     = isset( $v['ninja_column_7'] ) ? trim( $v['ninja_column_7'] ) : '';
-		$date_str  = isset( $v['ninja_column_8'] ) ? trim( $v['ninja_column_8'] ) : '';
+		$event_raw = isset( $v['ninja_column_1'] ) ? trim( (string) $v['ninja_column_1'] ) : '';
+		$col2      = isset( $v['ninja_column_2'] ) ? trim( (string) $v['ninja_column_2'] ) : '';
+		$col3      = isset( $v['ninja_column_3'] ) ? trim( (string) $v['ninja_column_3'] ) : '';
+		$col4      = isset( $v['ninja_column_4'] ) ? trim( (string) $v['ninja_column_4'] ) : '';
+		$perf      = isset( $v['ninja_column_5'] ) ? trim( (string) $v['ninja_column_5'] ) : '';
+		$athlete   = isset( $v['ninja_column_6'] ) ? trim( (string) $v['ninja_column_6'] ) : '';
+		$venue     = isset( $v['ninja_column_7'] ) ? trim( (string) $v['ninja_column_7'] ) : '';
+		$date_str  = isset( $v['ninja_column_8'] ) ? trim( (string) $v['ninja_column_8'] ) : '';
+
+		// Skip the source table's own header row.
+		if ( strcasecmp( $event_raw, 'event' ) === 0 ) return null;
 
 		$event = self::normalise_event( $event_raw );
-		$age   = self::map_age_group( $age_raw, $age_num );
+		$age   = self::map_age_group( $col2, $col3, $col4 );
 
 		if ( ! $event || ! $age || ! $perf || ! $athlete ) {
 			return null;
@@ -196,8 +217,14 @@ class CRS_Seeder {
 		return $raw;
 	}
 
-	protected static function map_age_group( $raw, $age_num = null ) {
-		$raw = strtolower( $raw );
+	/**
+	 * Resolve the age group from the three columns the legacy table uses.
+	 *
+	 * Tries column_3 first (the u-tag for year-group rows), then column_2
+	 * (the explicit label for adult rows), then column_4 (numeric age for
+	 * kids or v-tag for Masters). Empty cells are treated as missing.
+	 */
+	protected static function map_age_group( $col2, $col3, $col4 ) {
 		$direct = array(
 			'u14' => 'U14', 'u16' => 'U16', 'u18' => 'U18', 'u20' => 'U20',
 			'u23' => 'SEN', 'sen' => 'SEN', 'senior' => 'SEN', 'open' => 'SEN',
@@ -205,17 +232,53 @@ class CRS_Seeder {
 			'v55' => 'V55', 'v60' => 'V60', 'v65' => 'V65', 'v70' => 'V70',
 			'v75' => 'V75', 'v80' => 'V80', 'v85' => 'V80', 'v90' => 'V80',
 		);
-		if ( isset( $direct[ $raw ] ) ) return $direct[ $raw ];
 
-		// Legacy u7..u13 single-year tags → derive from age column.
-		if ( preg_match( '/^u(\d+)$/', $raw, $m ) ) {
-			$age_num = $age_num ?: (int) $m[1];
-		}
-		if ( $age_num !== null ) {
-			foreach ( crs_age_groups() as $code => $b ) {
-				if ( $age_num >= $b['min'] && $age_num <= $b['max'] ) return $code;
+		// Clean each cell: lowercase, strip implement weight suffix ("u20 6kg" → "u20").
+		$clean = function ( $s ) {
+			$s = strtolower( trim( (string) $s ) );
+			$s = preg_replace( '/\s+\d+(\.\d+)?\s*(kg|g)$/', '', $s );
+			return trim( $s );
+		};
+		$c2 = $clean( $col2 );
+		$c3 = $clean( $col3 );
+		$c4 = $clean( $col4 );
+
+		// 1) Direct label lookup, column_3 → column_2 → column_4.
+		foreach ( array( $c3, $c2, $c4 ) as $c ) {
+			if ( $c !== '' && isset( $direct[ $c ] ) ) {
+				return $direct[ $c ];
 			}
 		}
+
+		// 2) u<N> pattern (handles u8/u9/u10/u11/u12/u13/u15/u17/u19), column_3 then column_2.
+		foreach ( array( $c3, $c2 ) as $c ) {
+			if ( preg_match( '/^u(\d+)$/', $c, $m ) ) {
+				$n = (int) $m[1];
+				foreach ( crs_age_groups() as $code => $b ) {
+					if ( $n >= $b['min'] && $n <= $b['max'] ) return $code;
+				}
+			}
+		}
+
+		// 3) v-tag in column_4 (Masters separator rows where col2 is empty/"Masters").
+		if ( preg_match( '/^v(\d+)$/', $c4, $m ) ) {
+			$n = (int) $m[1];
+			if ( $n >= 80 ) return 'V80';
+			$bucket = 'V' . ( floor( $n / 5 ) * 5 );
+			if ( in_array( $bucket, array_keys( crs_age_groups() ), true ) ) return $bucket;
+		}
+
+		// 4) Bare numeric age in column_4 (only if it's a real positive integer).
+		if ( $c4 !== '' && preg_match( '/^\d+$/', $c4 ) ) {
+			$n = (int) $c4;
+			if ( $n >= 7 ) {
+				foreach ( crs_age_groups() as $code => $b ) {
+					if ( $n >= $b['min'] && $n <= $b['max'] ) return $code;
+				}
+			}
+		}
+
+		// Nothing matched → skip this row.
 		return '';
 	}
 
